@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+dist/
+build/
+.DS_Store
+data/raw/
+data/prepared/
+*.pdb
+
+# Local manuscript and figure exports
+/paper/

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "struct2ppi-rapid"
+version = "1.0.0"
+description = "Struct2PPI chain-contact graph with a RAPID binding score on each edge."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "venzera" }]
+dependencies = [
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "catboost",
+    "joblib",
+    "biotite",
+    "biopython",
+    "freesasa",
+    "prodigy-prot",
+]
+
+[project.optional-dependencies]
+full = ["voronotalt"]
+
+[project.scripts]
+struct2ppi-rapid = "rapid.struct2ppi:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

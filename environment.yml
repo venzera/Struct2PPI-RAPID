@@ -1,0 +1,17 @@
+name: struct2ppi-rapid
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - numpy=2.2.6
+  - scipy=1.15.3
+  - scikit-learn=1.7.2
+  - biotite=1.2.0
+  - biopython=1.85
+  - joblib=1.6.0
+  - pip
+  - pip:
+      - catboost==1.2.10
+      - freesasa==2.2.1
+      - prodigy-prot==2.5.1
+      - voronotalt==1.1.479

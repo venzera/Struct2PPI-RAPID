@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+title: "Struct2PPI-RAPID"
+message: "If you use this viewer, cite Struct2PPI for the graph and RAPID for the binding score."
+type: software
+authors:
+  - alias: venzera
+license: MIT
+version: 1.0.0
+date-released: 2026-12-18
+references:
+  - type: software
+    title: "Struct2PPI"
+    repository-code: "https://github.com/venzera/Struct2PPI"
+  - type: software
+    title: "RAPID"
+    repository-code: "https://github.com/venzera/RAPID"
