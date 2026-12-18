@@ -18,6 +18,7 @@ import sys
 import warnings
 from itertools import combinations
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from Bio.PDB import MMCIFParser, PDBIO, PDBParser, Select, is_aa
@@ -371,14 +372,41 @@ def _finite(value) -> bool:
         return False
 
 
-def score_interfaces(pdb_path: Path, interactions: dict[tuple[str, str], int], model: str, complex_id: str) -> list[dict]:
+def _score_isolated_pairs(pdb_path: Path, pairs: list[tuple[str, str]], model: str, complex_id: str) -> list[dict]:
+    """Index the first PDB model once and pass only the two partners to RAPID."""
+    blocks = {chain: [] for pair in pairs for chain in pair}
+    with pdb_path.open("rb") as source:
+        for line in source:
+            if line.startswith(b"ENDMDL"):
+                break
+            if line.startswith((b"ATOM  ", b"TER   ")) and len(line) > 21:
+                chain = chr(line[21])
+                if chain in blocks:
+                    blocks[chain].append(line.rstrip(b"\r\n") + b"\n")
+    chains = {chain: b"".join(lines) for chain, lines in blocks.items()}
+    rows = []
+    with TemporaryDirectory(prefix="struct2ppi-") as directory:
+        pair_path = Path(directory) / "pair.pdb"
+        for a, b in pairs:
+            pair_path.write_bytes(chains[a] + chains[b] + b"END\n")
+            rows.extend(predict_interfaces(pair_path, [(a, b)], model=model, complex_id=complex_id))
+    return rows
+
+
+def score_interfaces(
+    pdb_path: Path, interactions: dict[tuple[str, str], int], model: str, complex_id: str, *, fast: bool = False,
+) -> list[dict]:
     """Score each contacting pair and attach the graph contact count."""
     pairs = list(interactions)
     if not pairs:
         return []
     noun = "interface" if len(pairs) == 1 else "interfaces"
-    print(f"Scoring {len(pairs)} {noun} with {MODEL_IDS[model]}...")
-    rows = predict_interfaces(pdb_path, pairs, model=model, complex_id=complex_id)
+    mode = " (fast mode, isolated pairs)" if fast else ""
+    print(f"Scoring {len(pairs)} {noun} with {MODEL_IDS[model]}{mode}...")
+    if fast:
+        rows = _score_isolated_pairs(pdb_path, pairs, model, complex_id)
+    else:
+        rows = predict_interfaces(pdb_path, pairs, model=model, complex_id=complex_id)
     scored = []
     for (chain1, chain2), row in zip(pairs, rows):
         enriched = dict(row)
@@ -403,7 +431,7 @@ def _affinity_key(row: dict) -> tuple[int, float]:
     return (0, float(value))
 
 
-def write_scores(rows: list[dict], output_file: Path) -> None:
+def _scores_csv(rows: list[dict]) -> str:
     fields = [
         "complex_id",
         "partner1",
@@ -418,14 +446,19 @@ def write_scores(rows: list[dict], output_file: Path) -> None:
         "feature_seconds",
         "inference_seconds",
     ]
-    with output_file.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            flat = {key: row.get(key, "") for key in fields}
-            for key in ("delta_g_kcal_mol", "kd_M_25C", "feature_seconds", "inference_seconds"):
-                flat[key] = f"{float(row[key]):.6g}" if _finite(row.get(key)) else ""
-            writer.writerow(flat)
+    handle = io.StringIO(newline="")
+    writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        flat = {key: row.get(key, "") for key in fields}
+        for key in ("delta_g_kcal_mol", "kd_M_25C", "feature_seconds", "inference_seconds"):
+            flat[key] = f"{float(row[key]):.6g}" if _finite(row.get(key)) else ""
+        writer.writerow(flat)
+    return handle.getvalue()
+
+
+def write_scores(rows: list[dict], output_file: Path) -> None:
+    output_file.write_bytes(_scores_csv(rows).encode("utf-8"))
 
 
 def _interface_rotation(first: np.ndarray, second: np.ndarray, center: list[float]) -> list[float]:
@@ -521,6 +554,7 @@ def _view_payload(
         "model": MODEL_IDS[model],
         "cutoff": cutoff,
         "camera": camera,
+        "scoresCsv": _scores_csv(rows),
         "width": _CANVAS_W,
         "height": _CANVAS_H,
         "nodeSize": _NODE,
@@ -533,11 +567,15 @@ def render_html(payload: dict, output_file: Path) -> None:
     data = json.dumps(payload, allow_nan=False).replace("<", "\\u003c")
     title = html.escape(f"Struct2PPI-RAPID: {payload['name']}")
     subtitle = html.escape(f"{payload['model']} · {payload['cutoff']:g} Å contact cutoff")
+    if payload.get("fast"):
+        subtitle += " · Fast mode (isolated pairs)"
     page = _PAGE.replace("__TITLE__", title).replace("__SUBTITLE__", subtitle).replace("__DATA__", data)
     output_file.write_text(page)
 
 
-def run(structure: Path, output_dir: Path, model: str = "rapid", cutoff: float = 5.0) -> dict:
+def run(
+    structure: Path, output_dir: Path, model: str = "rapid", cutoff: float = 5.0, *, fast: bool = False,
+) -> dict:
     """Write the Struct2PPI-RAPID page and the interface score table."""
     model = model.lower()
     if model not in MODEL_IDS:
@@ -557,12 +595,15 @@ def run(structure: Path, output_dir: Path, model: str = "rapid", cutoff: float =
     contact_map = _find_contacts(parsed, cutoff, verbose=True)
     interactions = {pair: len(hits) for pair, hits in contact_map.items()}
     print(f"Interfaces to score: {len(interactions)}")
-    rows = score_interfaces(pdb_path, interactions, model, structure.stem)
+    rows = score_interfaces(pdb_path, interactions, model, structure.stem, fast=fast)
     payload = _view_payload(parsed, labels, rows, model, cutoff, structure.stem, contact_map)
-    html_path = output_dir / f"{structure.stem}_struct2ppi_rapid.html"
-    scores_path = output_dir / f"{structure.stem}_struct2ppi_rapid_scores.csv"
+    prefix = f"{structure.stem}_struct2ppi_rapid" + ("_fast" if fast else "")
+    html_path = output_dir / f"{prefix}.html"
+    scores_path = output_dir / f"{prefix}_scores.csv"
+    payload["fast"] = fast
+    payload["scoresFile"] = scores_path.name
     render_html(payload, html_path)
-    write_scores(rows, scores_path)
+    scores_path.write_bytes(payload["scoresCsv"].encode("utf-8"))
     failed = sum(1 for row in rows if not str(row.get("status", "")).startswith("ok"))
     print(f"Wrote {html_path}")
     print(f"Wrote {scores_path} ({len(rows) - failed} scored, {failed} failed)")
@@ -570,35 +611,68 @@ def run(structure: Path, output_dir: Path, model: str = "rapid", cutoff: float =
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("structure", help="Complex in PDB or mmCIF format.")
+    parser.add_argument(
+        "structure",
+        metavar="FILE",
+        help="Protein assembly in PDB or mmCIF format (.pdb, .cif, .mmcif). Use single-character chain IDs.",
+    )
     parser.add_argument(
         "--cutoff",
         type=float,
         default=5.0,
-        help="Heavy-atom distance cutoff in angstroms. Pairs inside this cutoff are drawn and scored (default: 5.0).",
+        metavar="DIST",
+        help=(
+            "Draw and score pairs whose closest heavy atoms are less than DIST apart "
+            "(default: %(default)s Å)."
+        ),
     )
     parser.add_argument(
         "--model",
         default="rapid",
         choices=list(MODEL_IDS),
-        help="RAPID model used to score each interface (default: rapid).",
+        metavar="MODEL",
+        help=f"Choose from {', '.join(MODEL_IDS)} (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Score each pair in isolation to save time. Removing surrounding chains can change ΔG. "
+            "The viewer still shows the full assembly."
+        ),
     )
     parser.add_argument(
         "--output-dir",
         default=".",
-        help="Directory for the HTML view and the score table (default: current directory).",
+        metavar="DIR",
+        help="Output directory, created if needed (default: current directory).",
     )
 
 
 def execute(args) -> int:
-    result = run(Path(args.structure), Path(args.output_dir), model=args.model, cutoff=args.cutoff)
+    result = run(Path(args.structure), Path(args.output_dir), model=args.model, cutoff=args.cutoff, fast=args.fast)
     return 0 if result["n_failed"] == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="struct2ppi-rapid",
-        description="Struct2PPI-RAPID draws each protein chain and scores every contacting pair with RAPID.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Predict binding free energy (ΔG, kcal/mol) for each contacting chain pair.\n"
+            "By default, RAPID scores each pair using the full assembly as input."
+        ),
+        epilog="""Examples
+  struct2ppi-rapid PDBs/9YUA.cif --cutoff 5.0 --output-dir results/9YUA
+  struct2ppi-rapid PDBs/9YUA.cif --fast --output-dir results/9YUA
+
+Output files
+  <name>_struct2ppi_rapid.html        Interactive 3D assembly and network
+  <name>_struct2ppi_rapid_scores.csv  Contacts, ΔG, Kd at 25 °C and status
+  <name>_struct2ppi.pdb               Converted coordinates (mmCIF input only)
+
+Fast mode adds _fast after _rapid in the HTML and CSV filenames.
+Open the HTML with internet access to load 3Dmol.js.""",
     )
     add_arguments(parser)
     args = parser.parse_args(argv)
@@ -632,6 +706,12 @@ _PAGE = """<!DOCTYPE html>
         button { font: inherit; color: inherit; cursor: pointer; }
         .control { background: white; border: 1px solid #cad7e4; border-radius: 6px; font-size: 13px; padding: 5px 10px; }
         .control:hover { background: #eef5fc; }
+        #download { display: inline-flex; gap: 7px; align-items: center; color: #155293; text-decoration: none; font-weight: 600; }
+        #download svg { width: 15px; height: 15px; }
+        #atom-key { font-weight: 600; }
+        #atom-key span { margin: 0 3px; white-space: nowrap; }
+        #atom-key span::before { content: ""; display: inline-block; width: 8px; height: 8px;
+                                 margin-right: 4px; border-radius: 50%; background: var(--color); }
         .control[aria-pressed="true"] { color: #155293; background: #e8f2ff; border-color: #aac9ed; }
         @media (max-width: 1000px) {
             #assembly .bar { padding: 0 8px; gap: 4px; }
@@ -644,6 +724,9 @@ _PAGE = """<!DOCTYPE html>
         #assembly { display: flex; flex-direction: column; }
         #structure, #network { position: relative; overflow: hidden; }
         #structure { flex: 1; min-height: 220px; }
+        #assembly-viewer, #highlight-viewer { position: absolute; inset: 0; }
+        #assembly-viewer.faded { opacity: 0.10; }
+        #highlight-viewer { pointer-events: none; }
         #network { height: clamp(440px, min(55vw, 100vh - 218px), 890px); }
         .hint { margin: 0; padding: 7px; text-align: center; font-size: 12px; color: #516880; }
         #container { position: absolute; transform-origin: top left; }
@@ -687,6 +770,12 @@ _PAGE = """<!DOCTYPE html>
     <header>
         <h1>__TITLE__</h1>
         <span id="subtitle">__SUBTITLE__</span>
+        <a class="control" id="download" download>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
+            </svg>
+            Download interface scores (CSV)
+        </a>
     </header>
     <div id="selection">
         <div id="details" aria-live="polite"></div>
@@ -701,8 +790,14 @@ _PAGE = """<!DOCTYPE html>
                     <button class="control" id="reset">Full view</button>
                 </div>
             </div>
-            <div id="structure"></div>
-            <p class="hint">Drag to rotate · Scroll to zoom</p>
+            <div id="structure">
+                <div id="assembly-viewer"></div>
+                <div id="highlight-viewer" aria-hidden="true"></div>
+            </div>
+            <p class="hint">
+                <span id="atom-key" hidden>Side chains · </span>
+                <span id="controls-hint">Drag to rotate · Scroll to zoom</span>
+            </p>
         </section>
         <section>
             <div class="bar"><h2>Interaction network</h2><span class="muted">ΔG (kcal/mol)</span></div>
@@ -735,11 +830,25 @@ _PAGE = """<!DOCTYPE html>
         const clearButton = document.getElementById("clear");
         const resetButton = document.getElementById("reset");
         const focusButton = document.getElementById("focus");
-        const tints = ["#80b3fa", "#ffae79"];
-        const colors = ["#1460dc", "#e75115"];
+        const download = document.getElementById("download");
+        download.download = data.scoresFile || data.name + "_struct2ppi_rapid_scores.csv";
+        download.href = URL.createObjectURL(new Blob([data.scoresCsv], {type: "text/csv;charset=utf-8"}));
+
+        const tints = ["#28ae69", "#fa8e42"];
+        const colors = ["#06964b", "#ea7116"];
+        const backbone = new Set(["N", "CA", "C", "O", "OXT", "OT1", "OT2"]);
+        const elements = {N: "#2659ec", O: "#ec252c", S: "#ebbd0e"};
+        const atomKey = document.getElementById("atom-key");
+        for (const [symbol, name] of Object.entries({N: "Nitrogen", O: "Oxygen", S: "Sulfur"})) {
+            const item = document.createElement("span");
+            item.textContent = name;
+            item.style.setProperty("--color", elements[symbol]);
+            atomKey.append(item);
+        }
         const palette = ["#357cb9", "#25a59f", "#97c9ee", "#559ada", "#69cbb9", "#617dc2"];
         const models = new Map();
-        let viewer, selectedEdge = null, selectedIds = [];
+        const assemblyHost = document.getElementById("assembly-viewer");
+        let viewer, highlightViewer, selectedEdge = null, selectedIds = [];
         const fmtDg = value => Number.isFinite(value) ? value.toFixed(2) : "N/A";
         const fmtKd = value => Number.isFinite(value) ? value.toExponential(2) : "N/A";
         const summary = document.getElementById("subtitle");
@@ -747,35 +856,51 @@ _PAGE = """<!DOCTYPE html>
             " · " + edges.length + (edges.length === 1 ? " interface" : " interfaces");
 
         let focused = false;
-        // Keep the deposited coordinates for every chain in the same viewer.
-        function styleAssembly() {
-            nodes.forEach((node, i) => {
-                const index = selectedIds.indexOf(node.id);
-                const model = models.get(node.id);
-                if (index >= 0 && selectedEdge) {
-                    const residues = new Set(selectedEdge.site[index]);
-                    // Reapply even if this chain was also part of the previous interface.
-                    model.setStyle({}, {cartoon: {color: tints[index], opacity: 0.79}});
-                    model.setStyle({predicate: atom => residues.has(atom.rescode)}, {
-                        cartoon: {color: colors[index], opacity: 0.79}, stick: {color: colors[index], radius: 0.19}
-                    });
-                    node.color = tints[index];
-                } else {
-                    const cartoon = index >= 0 ? {color: colors[index]} :
-                        selectedIds.length ? {color: "#91a9c1", opacity: focused ? 0.19 : 0.5} : {color: palette[i % palette.length]};
-                    if (node.color !== cartoon.color || node.opacity !== cartoon.opacity) {
-                        model.setStyle({}, {cartoon});
-                        node.color = cartoon.color;
-                        node.opacity = cartoon.opacity;
-                    }
-                }
+        function inSite(atom) {
+            if (!selectedEdge) return false;
+            const index = selectedIds.indexOf(atom.chain);
+            return index >= 0 && selectedEdge.site[index].includes(atom.rescode);
+        }
+        function styleInterface(model, index) {
+            const color = colors[index];
+            const cartoon = {color, opacity: 1};
+            const sidechain = atom => inSite(atom) && !backbone.has(atom.atom) && atom.elem !== "H";
+            model.setStyle({}, {cartoon: {color: tints[index], opacity: 0.88}});
+            model.setStyle({predicate: inSite}, {cartoon});
+            model.setStyle({predicate: sidechain}, {
+                cartoon,
+                stick: {radius: 0.19, colorscheme: {prop: "elem", map: {C: color, ...elements}}}
             });
+            // Anchor side chains to the ribbon without putting any backbone atom in stick style.
+            const atoms = model.selectedAtoms({});
+            for (const cb of atoms) {
+                if (cb.atom !== "CB" || !inSite(cb)) continue;
+                const ca = cb.bonds.map(i => atoms[i]).find(a => a.atom === "CA" && a.rescode === cb.rescode);
+                if (ca) highlightViewer.addCylinder({start: ca, end: cb, color, radius: 0.19, fromCap: 2, toCap: 2});
+            }
+        }
+        function styleAssembly() {
+            // 3Dmol depth-tests translucent cartoons together. Composite the context
+            // separately so a faded foreground chain cannot mask a selected ribbon.
+            assemblyHost.classList.toggle("faded", selectedIds.length > 0);
+            highlightViewer.clear();
+            models.forEach((model, id) => {
+                if (selectedIds.includes(id)) model.hide();
+                else model.show();
+            });
+            selectedIds.forEach((id, index) => {
+                const model = highlightViewer.addModel(nodeById[id].pdb, "pdb");
+                if (selectedEdge) styleInterface(model, index);
+                else model.setStyle({}, {cartoon: {color: colors[index], opacity: 1}});
+            });
+            highlightViewer.render();
             viewer.render();
         }
         function fitCamera() {
             const aspect = host.clientWidth / host.clientHeight;
             if (focused) {
-                viewer.zoomTo({predicate: atom => Boolean(atom.style.stick)});
+                // Include glycine and backbone-only contacts in the camera framing.
+                viewer.zoomTo({predicate: inSite});
                 viewer.setView([...viewer.getView().slice(0, 4), ...selectedEdge.rotation]);
                 viewer.zoom(0.84 * Math.min(1, aspect));
                 return;
@@ -793,14 +918,23 @@ _PAGE = """<!DOCTYPE html>
             focused = closeUp && Boolean(selectedEdge);
             focusButton.setAttribute("aria-pressed", String(focused));
             resetButton.setAttribute("aria-pressed", String(Boolean(selectedEdge) && !focused));
-            styleAssembly();
             if (refit) fitCamera();
         }
         function initViewers() {
             try {
                 if (!window.$3Dmol) throw new Error("3Dmol.js unavailable");
-                viewer = $3Dmol.createViewer(host, {backgroundColor: "white", disableFog: true});
-                nodes.forEach(node => models.set(node.id, viewer.addModel(node.pdb, "pdb")));
+                viewer = $3Dmol.createViewer(assemblyHost, {backgroundColor: "white", disableFog: true});
+                highlightViewer = $3Dmol.createViewer("highlight-viewer", {backgroundAlpha: 0, disableFog: true});
+                highlightViewer.setBackgroundColor("white", 0);
+                const depth = Math.max(50, data.camera.diameter * 2);
+                highlightViewer.setSlab(-depth, depth);
+                viewer.linkViewer(highlightViewer);
+                nodes.forEach((node, i) => {
+                    const model = viewer.addModel(node.pdb, "pdb");
+                    model.setStyle({}, {cartoon: {color: palette[i % palette.length]}});
+                    models.set(node.id, model);
+                });
+                styleAssembly();
                 showStructure(false);
             } catch (error) {
                 console.error(error);
@@ -830,7 +964,7 @@ _PAGE = """<!DOCTYPE html>
             details.replaceChildren();
             clearButton.hidden = !ids.length;
             if (!ids.length) {
-                details.textContent = edges.length ? "Select an edge or ΔG value to zoom in and show contacting residues as sticks." :
+                details.textContent = edges.length ? "Select an edge or ΔG value to zoom in and show contacting side chains as sticks." :
                     "No interfaces at this cutoff. Double-click a node to highlight its chain.";
             }
             ids.forEach((id, i) => {
@@ -867,6 +1001,9 @@ _PAGE = """<!DOCTYPE html>
             });
             drawEdges();
             focusButton.hidden = !edge || !viewer;
+            atomKey.hidden = focusButton.hidden;
+            document.getElementById("controls-hint").hidden = !atomKey.hidden;
+            if (viewer) styleAssembly();
             showStructure(Boolean(edge), Boolean(edge) || focused);
         }
         const showPair = edge => select([edge.chain1, edge.chain2], edge);
@@ -1065,6 +1202,7 @@ _PAGE = """<!DOCTYPE html>
             container.style.left = (network.clientWidth - data.width * scale) / 2 + "px";
             container.style.top = (network.clientHeight - data.height * scale) / 2 + "px";
             if (viewer) {
+                highlightViewer.resize();
                 viewer.resize();
                 fitCamera();
             }

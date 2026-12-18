@@ -81,3 +81,75 @@ END
     assert edge["site"] == [["42^A"], ["7"]]
     rotation = Rotation.from_quat(edge["rotation"])
     np.testing.assert_allclose(rotation.apply([0, 3, 0]), [0, 3, 0], atol=1e-6)
+
+
+def test_report_embeds_same_csv_as_score_file(tmp_path):
+    import csv
+    import json
+    from io import StringIO
+
+    from Bio.PDB import PDBParser
+
+    from rapid.struct2ppi import _view_payload, render_html, write_scores
+
+    pdb = """ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C
+ATOM      2  CA  ALA B   1       0.000   3.000   0.000  1.00 10.00           C
+END
+"""
+    structure = PDBParser(QUIET=True).get_structure("test", StringIO(pdb))
+    rows = [{
+        "partner1": "A", "partner2": "B", "residue_contacts": 1,
+        "delta_g_kcal_mol": float("nan"), "status": "error", "error": 'missing, "quoted" </script>',
+    }]
+    csv_path = tmp_path / "scores.csv"
+    report = tmp_path / "report.html"
+    write_scores(rows, csv_path)
+    render_html(_view_payload(structure, {}, rows, "rapid", 5, "test"), report)
+
+    data = report.read_text().split('<script id="struct2ppi-data" type="application/json">')[1].split("</script>")[0]
+    scores = json.loads(data)["scoresCsv"]
+    assert scores.encode("utf-8") == csv_path.read_bytes()
+    row, = csv.DictReader(StringIO(scores))
+    assert row["error"] == rows[0]["error"]
+    assert row["delta_g_kcal_mol"] == ""
+
+
+def test_fast_mode_isolates_pairs_and_preserves_default_outputs(tmp_path, monkeypatch):
+    import json
+
+    from rapid import struct2ppi
+
+    pdb = tmp_path / "example.pdb"
+    pdb.write_text("""ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C
+ATOM      2  CA  ALA B   1       0.000   4.000   0.000  1.00 10.00           C
+ATOM      3  CA  ALA a   1       0.000   8.000   0.000  1.00 10.00           C
+END
+""")
+    calls = []
+
+    def spy(path, pairs, model, complex_id):
+        atoms = [line[21] for line in path.read_text().splitlines() if line.startswith("ATOM")]
+        calls.append((path, atoms, pairs, model, complex_id))
+        return [{"status": "ok"} for _ in pairs]
+
+    monkeypatch.setattr(struct2ppi, "predict_interfaces", spy)
+    args = [str(pdb), "--output-dir", str(tmp_path), "--model", "rapid-lite"]
+    assert struct2ppi.main(args) == 0
+    assert calls == [(pdb, ["A", "B", "a"], [("A", "B"), ("B", "a")], "rapid-lite", "example")]
+    originals = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+    calls.clear()
+    assert struct2ppi.main([*args, "--fast"]) == 0
+    assert len(calls) == 2
+    for (path, atoms, pairs, model, name), pair in zip(calls, [("A", "B"), ("B", "a")]):
+        assert atoms == list(pair)
+        assert pairs == [pair]
+        assert model == "rapid-lite" and name == "example"
+        assert not path.exists()
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    page = (tmp_path / "example_struct2ppi_rapid_fast.html").read_text()
+    assert "Fast mode (isolated pairs)" in page
+    payload = json.loads(page.split('<script id="struct2ppi-data" type="application/json">')[1].split("</script>")[0])
+    assert len(payload["nodes"]) == 3 and len(payload["edges"]) == 2
+    assert payload["scoresFile"] == "example_struct2ppi_rapid_fast_scores.csv"
+    assert payload["scoresCsv"].encode() == (tmp_path / payload["scoresFile"]).read_bytes()
