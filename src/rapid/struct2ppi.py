@@ -9,6 +9,7 @@ mutation scanning and one-versus-all modes are not part of this view.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import csv
 import html
 import io
@@ -476,6 +477,14 @@ def _interface_rotation(first: np.ndarray, second: np.ndarray, center: list[floa
     return Rotation.from_matrix([horizontal, vertical, np.cross(horizontal, vertical)]).as_quat().tolist()
 
 
+def _chain_color(index: int) -> str:
+    """Space successive chains around the color wheel by the golden angle."""
+    hue = (0.57 + index * 0.381966) % 1
+    lightness = (0.52, 0.63, 0.46, 0.57)[index % 4]
+    rgb = colorsys.hls_to_rgb(hue, lightness, 0.64)
+    return "#" + "".join(f"{round(channel * 255):02x}" for channel in rgb)
+
+
 def _view_payload(
     structure, labels: dict[str, str], rows: list[dict], model: str, cutoff: float, name: str,
     contact_map: _Contacts | None = None,
@@ -496,11 +505,12 @@ def _view_payload(
         contact_total[chain1] = contact_total.get(chain1, 0) + contacts
         contact_total[chain2] = contact_total.get(chain2, 0) + contacts
     nodes = []
-    for chain_id in chain_ids:
+    for index, chain_id in enumerate(chain_ids):
         x, y = positions[chain_id]
         nodes.append(
             {
                 "id": chain_id,
+                "color": _chain_color(index),
                 "x": round(x, 2),
                 "y": round(y, 2),
                 "label": labels.get(chain_id) or f"Chain {chain_id}",
@@ -878,25 +888,33 @@ _PAGE = """<!DOCTYPE html>
                 if (ca) renderer.addCylinder({start: ca, end: cb, color, radius: 0.19, fromCap: 2, toCap: 2});
             }
         }
-        let overviewHighlights = [];
+        function baseColor(node) {
+            return selectedIds.length ? neutralColor : node.color;
+        }
         function styleAssembly() {
             // Only the close-up needs a separate layer to keep foreground chains
             // from obscuring the interface. Full view uses one opaque 3D scene.
             host.classList.toggle("focused", focused);
-            highlightViewer.clear();
+            if (focused) {
+                highlightViewer.removeAllModels();
+                highlightViewer.removeAllShapes();
+            }
             viewer.removeAllShapes();
             nodes.forEach(node => {
                 const model = models.get(node.id);
-                if (overviewHighlights.includes(node.id)) {
-                    model.setStyle({}, {cartoon: {color: neutralColor, opacity: 1}});
+                const color = baseColor(node);
+                if (node.ribbonColor !== color) {
+                    model.setStyle({}, {cartoon: {color, opacity: 1}});
+                    node.ribbonColor = color;
                 }
                 if (focused && selectedIds.includes(node.id)) model.hide();
                 else model.show();
             });
-            overviewHighlights = focused ? [] : selectedIds;
             const renderer = focused ? highlightViewer : viewer;
             selectedIds.forEach((id, index) => {
                 const model = focused ? highlightViewer.addModel(nodeById[id].pdb, "pdb") : models.get(id);
+                // Reapply the base style when a Full view highlight is cleared or moved.
+                if (!focused) nodeById[id].ribbonColor = null;
                 if (selectedEdge) styleInterface(renderer, model, index);
                 else model.setStyle({}, {cartoon: {color: colors[index], opacity: 1}});
             });
@@ -938,9 +956,7 @@ _PAGE = """<!DOCTYPE html>
                 highlightViewer.setSlab(-depth, depth);
                 viewer.linkViewer(highlightViewer);
                 nodes.forEach(node => {
-                    const model = viewer.addModel(node.pdb, "pdb");
-                    model.setStyle({}, {cartoon: {color: neutralColor, opacity: 1}});
-                    models.set(node.id, model);
+                    models.set(node.id, viewer.addModel(node.pdb, "pdb"));
                 });
                 showStructure(false);
             } catch (error) {
@@ -961,19 +977,19 @@ _PAGE = """<!DOCTYPE html>
             requestAnimationFrame(thumbnail);
         }
         function updateThumbnail(node, index) {
-            const color = index < 0 ? neutralColor : colors[index];
+            const color = index < 0 ? baseColor(node) : colors[index];
             if (node.thumbnailColor === color) return;
-            if (index < 0 && node.neutralImage) {
-                node.image.src = node.neutralImage;
-            } else {
-                preview.clear();
+            // Keep each rendered variant so clearing a selection is immediate.
+            if (!node.thumbnails) node.thumbnails = new Map();
+            if (!node.thumbnails.has(color)) {
+                preview.removeAllModels();
                 preview.addModel(node.pdb, "pdb");
                 preview.setStyle({}, {cartoon: {color}});
-                preview.zoomTo();
                 preview.render();
-                node.image.src = preview.pngURI();
-                if (index < 0) node.neutralImage = node.image.src;
+                preview.zoomTo();
+                node.thumbnails.set(color, preview.pngURI());
             }
+            node.image.src = node.thumbnails.get(color);
             node.thumbnailColor = color;
         }
         function select(ids, edge = null) {

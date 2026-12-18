@@ -31,6 +31,7 @@ END
     structure = parser.get_structure("test", StringIO(pdb))
     payload = _view_payload(structure, {}, [], "rapid", 5, "test")
     assert [n["id"] for n in payload["nodes"]] == ["A", "a"]
+    assert payload["nodes"][0]["color"] != payload["nodes"][1]["color"]
     coords = np.array([
         next(parser.get_structure(n["id"], StringIO(n["pdb"])).get_atoms()).coord
         for n in payload["nodes"]
@@ -40,6 +41,12 @@ END
     rotated = Rotation.from_quat(camera["quaternion"]).apply(coords - camera["center"])
     np.testing.assert_allclose(np.ptp(rotated, axis=0), [0, 30, 0], atol=1e-6)
     np.testing.assert_allclose(rotated.mean(axis=0), [0, 0, 0], atol=1e-6)
+
+
+def test_chain_colors_are_distinct_for_alphanumeric_pdb_ids():
+    from rapid.struct2ppi import _chain_color
+
+    assert len({_chain_color(i) for i in range(62)}) == 62
 
 
 def test_crowded_layout_has_distinct_draggable_nodes():
