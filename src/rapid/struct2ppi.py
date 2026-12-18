@@ -23,7 +23,9 @@ import numpy as np
 from Bio.PDB import MMCIFParser, PDBIO, PDBParser, Select, is_aa
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from Bio.PDB.PDBExceptions import PDBConstructionWarning
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
+from scipy.spatial.transform import Rotation
 
 from rapid.inference import MODEL_IDS, predict_interfaces
 from rapid.structure import RapidError
@@ -32,17 +34,10 @@ warnings.filterwarnings("ignore", category=PDBConstructionWarning)
 
 _R_KCAL = 0.00198720425864083
 _T_25C = 298.15
-_CANVAS_W = 1400
-_CANVAS_H = 1000
-_NODE = 100
-_EDGE_COLORS = [
-    "#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231",
-    "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe",
-    "#008080", "#e6beff", "#9a6324", "#fffac8", "#800000",
-    "#aaffc3", "#808000", "#ffd8b1", "#000075", "#808080",
-    "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff",
-    "#00ffff", "#ff8000", "#8000ff", "#0080ff", "#ff0080",
-]
+_CANVAS_W = 1100
+_CANVAS_H = 900
+_NODE = 82
+_EDGE_COLORS = ["#258d96", "#6382c6", "#8764b4", "#d18b3f", "#339ac2", "#42a880"]
 
 
 class _ChainSelect(Select):
@@ -183,13 +178,19 @@ def protein_chains(structure) -> list:
     return [chain for chain in model if is_protein_chain(chain)]
 
 
+def _residue_code(residue) -> str:
+    """Match 3Dmol's PDB rescode, including insertion codes such as 42^A."""
+    insertion = residue.id[2].strip()
+    return str(residue.id[1]) + ("^" + insertion if insertion else "")
+
+
 def _residue_atoms(chain):
     coords = []
     residues = []
     for residue in chain.get_residues():
         if residue.id[0] != " " or not is_aa(residue, standard=True):
             continue
-        token = f"{residue.resname}{residue.id[1]}"
+        token = _residue_code(residue)
         for atom in residue.get_atoms():
             if not _heavy(atom):
                 continue
@@ -200,8 +201,11 @@ def _residue_atoms(chain):
     return np.asarray(coords, dtype=float), residues
 
 
-def find_interactions(structure, distance_cutoff: float = 5.0, verbose: bool = False) -> dict[tuple[str, str], int]:
-    """Count unique cross-chain residue contacts inside ``distance_cutoff`` angstroms."""
+_Contacts = dict[tuple[str, str], set[tuple[str, str]]]
+
+
+def _find_contacts(structure, distance_cutoff: float, verbose: bool = False) -> _Contacts:
+    """Keep the exact residue pairs used for both contact counts and 3D highlighting."""
     if distance_cutoff <= 0:
         raise RapidError("The contact cutoff must be positive.")
     prepared = []
@@ -209,18 +213,25 @@ def find_interactions(structure, distance_cutoff: float = 5.0, verbose: bool = F
         coords, residues = _residue_atoms(chain)
         if coords is not None and len(coords):
             prepared.append((chain.id, coords, residues))
-    interactions: dict[tuple[str, str], int] = {}
+    contacts: _Contacts = {}
     total = len(prepared) * (len(prepared) - 1) // 2
     done = 0
     for (id1, coords1, res1), (id2, coords2, res2) in combinations(prepared, 2):
         done += 1
         hits = np.argwhere(cdist(coords1, coords2) < distance_cutoff)
         if len(hits):
-            seen = {(res1[i], res2[j]) for i, j in hits}
-            interactions[tuple(sorted((id1, id2)))] = len(seen)
+            if id1 < id2:
+                contacts[id1, id2] = {(res1[i], res2[j]) for i, j in hits}
+            else:
+                contacts[id2, id1] = {(res2[j], res1[i]) for i, j in hits}
         if verbose and (done % 100 == 0 or done == total):
             print(f"  Checked {done}/{total} chain pairs")
-    return interactions
+    return contacts
+
+
+def find_interactions(structure, distance_cutoff: float = 5.0, verbose: bool = False) -> dict[tuple[str, str], int]:
+    """Count unique cross-chain residue contacts inside ``distance_cutoff`` angstroms."""
+    return {pair: len(hits) for pair, hits in _find_contacts(structure, distance_cutoff, verbose).items()}
 
 
 def layout_positions(node_ids: list[str], edges: list[tuple[str, str]], seed: int = 42) -> dict[str, tuple[float, float]]:
@@ -230,7 +241,7 @@ def layout_positions(node_ids: list[str], edges: list[tuple[str, str]], seed: in
     if count == 0:
         return {}
     if count == 1:
-        return {ids[0]: ((_CANVAS_W - 320 - _NODE) / 2, (_CANVAS_H - _NODE) / 2)}
+        return {ids[0]: ((_CANVAS_W - _NODE) / 2, (_CANVAS_H - _NODE) / 2)}
     rng = np.random.default_rng(seed)
     pos = rng.random((count, 2))
     index = {node: i for i, node in enumerate(ids)}
@@ -271,9 +282,48 @@ def layout_positions(node_ids: list[str], edges: list[tuple[str, str]], seed: in
             return np.full(count, (low + high) / 2)
         return low + (values - lo) / (hi - lo) * (high - low)
 
-    xs = fit(pos[:, 0], 36, _CANVAS_W - _NODE - 320)
-    ys = fit(pos[:, 1], 36, _CANVAS_H - _NODE - 48)
-    return {node: (float(xs[i]), float(ys[i])) for i, node in enumerate(ids)}
+    # Align long networks with the vertical axis before fitting them to the panel.
+    pos -= pos.mean(axis=0)
+    pos = pos @ np.linalg.eigh(pos.T @ pos)[1]
+    xs = fit(pos[:, 0], 24, _CANVAS_W - _NODE - 24)
+    ys = fit(pos[:, 1], 24, _CANVAS_H - _NODE - 24)
+    points = np.column_stack((xs, ys))
+
+    # Crowded projections hide nodes and make edges impossible to click. Match
+    # chains to nearby staggered slots while preserving the force layout.
+    if np.any(np.triu(cdist(points, points) < _NODE + 28, k=1)):
+        cols = max(2, round(math.sqrt(count)))
+        rows = math.ceil(count / cols)
+        slots = np.array([
+            ((col + 0.5) * _CANVAS_W / cols - _NODE / 2,
+             (row + 0.5 + 0.42 * (col % 2)) * _CANVAS_H / (rows + 0.42) - _NODE / 2)
+            for row in range(rows) for col in range(cols)
+        ])
+        _, assignment = linear_sum_assignment(cdist(points, slots, "sqeuclidean"))
+        points = slots[assignment]
+    return {node: tuple(points[i]) for i, node in enumerate(ids)}
+
+
+def _assembly_camera(chains: list) -> dict:
+    """Frame the long axis vertically by rotating the camera, never the atoms."""
+    coords = np.array([
+        atom.coord for chain in chains for residue in chain
+        if residue.id[0] == " " and is_aa(residue, standard=True)
+        for atom in residue
+    ], dtype=float)
+    centered = coords - coords.mean(axis=0)
+    axes = np.linalg.eigh(centered.T @ centered)[1]
+    vertical, horizontal = axes[:, 2], axes[:, 0]
+    rotation = Rotation.from_matrix([horizontal, vertical, np.cross(horizontal, vertical)])
+    projected = rotation.apply(centered)
+    low, high = projected.min(axis=0), projected.max(axis=0)
+    center = rotation.inv().apply((low + high) / 2) + coords.mean(axis=0)
+    return {
+        "center": center.tolist(),
+        "quaternion": rotation.as_quat().tolist(),
+        "span": (high - low).tolist(),
+        "diameter": float(2 * np.linalg.norm(centered, axis=1).max()),
+    }
 
 
 def load_structure(path: Path, output_dir: Path):
@@ -378,7 +428,28 @@ def write_scores(rows: list[dict], output_file: Path) -> None:
             writer.writerow(flat)
 
 
-def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: str, cutoff: float, name: str) -> dict:
+def _interface_rotation(first: np.ndarray, second: np.ndarray, center: list[float]) -> list[float]:
+    """Show the two sides of the contact above and below each other."""
+    direction = second.mean(axis=0) - first.mean(axis=0)
+    distance = np.linalg.norm(direction)
+    if distance < 1e-6:
+        return [0.0, 0.0, 0.0, 1.0]
+    vertical = direction / distance
+    # Look in from outside the assembly, perpendicular to the contact direction.
+    outward = np.vstack((first, second)).mean(axis=0) - center
+    horizontal = np.cross(vertical, outward)
+    if np.linalg.norm(horizontal) < 1e-6:
+        horizontal = np.cross(vertical, np.eye(3)[np.argmin(np.abs(vertical))])
+    horizontal /= np.linalg.norm(horizontal)
+    return Rotation.from_matrix([horizontal, vertical, np.cross(horizontal, vertical)]).as_quat().tolist()
+
+
+def _view_payload(
+    structure, labels: dict[str, str], rows: list[dict], model: str, cutoff: float, name: str,
+    contact_map: _Contacts | None = None,
+) -> dict:
+    if contact_map is None:
+        contact_map = _find_contacts(structure, cutoff)
     chains = protein_chains(structure)
     chain_ids = [chain.id for chain in chains]
     by_pair = {(row["partner1"], row["partner2"]): row for row in rows}
@@ -406,6 +477,16 @@ def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: st
                 "pdb": chain_pdb(structure, chain_id),
             }
         )
+    camera = _assembly_camera(chains)
+    backbone = {
+        chain.id: {
+            _residue_code(residue): np.asarray(
+                residue["CA"].coord if "CA" in residue else next(residue.get_atoms()).coord, dtype=float
+            )
+            for residue in chain if residue.id[0] == " " and is_aa(residue, standard=True)
+        }
+        for chain in chains
+    }
     edge_rows = []
     for index, (chain1, chain2) in enumerate(edges):
         row = by_pair[(chain1, chain2)]
@@ -413,6 +494,10 @@ def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: st
         delta_g = float(row["delta_g_kcal_mol"]) if _finite(row.get("delta_g_kcal_mol")) else None
         kd = float(row["kd_M_25C"]) if _finite(row.get("kd_M_25C")) else None
         interface = row.get("n_interface_residues")
+        hits = contact_map[chain1, chain2]
+        site = [sorted({a for a, _ in hits}), sorted({b for _, b in hits})]
+        first = np.array([backbone[chain1][code] for code in site[0]])
+        second = np.array([backbone[chain2][code] for code in site[1]])
         edge_rows.append(
             {
                 "chain1": chain1,
@@ -420,6 +505,8 @@ def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: st
                 "label1": labels.get(chain1) or f"Chain {chain1}",
                 "label2": labels.get(chain2) or f"Chain {chain2}",
                 "contacts": contacts,
+                "site": site,
+                "rotation": _interface_rotation(first, second, camera["center"]),
                 "dg": delta_g,
                 "kd": kd,
                 "interface_residues": interface if interface != "" else None,
@@ -433,6 +520,7 @@ def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: st
         "name": name,
         "model": MODEL_IDS[model],
         "cutoff": cutoff,
+        "camera": camera,
         "width": _CANVAS_W,
         "height": _CANVAS_H,
         "nodeSize": _NODE,
@@ -444,10 +532,7 @@ def _view_payload(structure, labels: dict[str, str], rows: list[dict], model: st
 def render_html(payload: dict, output_file: Path) -> None:
     data = json.dumps(payload, allow_nan=False).replace("<", "\\u003c")
     title = html.escape(f"Struct2PPI-RAPID: {payload['name']}")
-    subtitle = html.escape(
-        f"{payload['model']} · contacts within {payload['cutoff']:g} Å · "
-        "ΔG is the RAPID score for that chain pair"
-    )
+    subtitle = html.escape(f"{payload['model']} · {payload['cutoff']:g} Å contact cutoff")
     page = _PAGE.replace("__TITLE__", title).replace("__SUBTITLE__", subtitle).replace("__DATA__", data)
     output_file.write_text(page)
 
@@ -469,10 +554,11 @@ def run(structure: Path, output_dir: Path, model: str = "rapid", cutoff: float =
         raise RapidError(f"No protein chains found in {structure.name}.")
     print(f"Struct2PPI-RAPID  {structure.name}")
     print(f"Protein chains: {len(chains)}   contact cutoff: {cutoff:g} Å   model: {MODEL_IDS[model]}")
-    interactions = find_interactions(parsed, cutoff, verbose=True)
+    contact_map = _find_contacts(parsed, cutoff, verbose=True)
+    interactions = {pair: len(hits) for pair, hits in contact_map.items()}
     print(f"Interfaces to score: {len(interactions)}")
     rows = score_interfaces(pdb_path, interactions, model, structure.stem)
-    payload = _view_payload(parsed, labels, rows, model, cutoff, structure.stem)
+    payload = _view_payload(parsed, labels, rows, model, cutoff, structure.stem, contact_map)
     html_path = output_dir / f"{structure.stem}_struct2ppi_rapid.html"
     scores_path = output_dir / f"{structure.stem}_struct2ppi_rapid_scores.csv"
     render_html(payload, html_path)
@@ -524,354 +610,403 @@ def main(argv: list[str] | None = None) -> int:
 
 
 _PAGE = """<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>__TITLE__</title>
     <script src="https://3Dmol.org/build/3Dmol-min.js"></script>
     <style>
-        body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background: #f5f5f5; color: #222; }
-        h1 { text-align: center; margin: 0 0 4px; font-size: 22px; }
-        .subtitle { text-align: center; color: #555; margin: 0 0 14px; font-size: 13px; }
-        #container {
-            position: relative; width: 1400px; height: 1000px; margin: 0 auto;
-            background: white; border: 1px solid #ddd; border-radius: 8px; overflow: hidden;
+        * { box-sizing: border-box; }
+        body { margin: 0 auto; max-width: 1680px; padding: 18px 24px; background: #f3f6fa; color: #172d44;
+               font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+        header, .bar, #selection, #details { display: flex; align-items: center; gap: 12px; }
+        header, .bar { justify-content: space-between; }
+        header { flex-wrap: wrap; margin-bottom: 14px; }
+        h1, h2 { margin: 0; font-size: 21px; letter-spacing: -.025em; }
+        h2 { font-size: 16px; }
+        .muted, #subtitle { font-size: 13px; color: #506781; }
+        #workspace { display: grid; grid-template-columns: minmax(270px, 1fr) minmax(0, 2fr); gap: 14px; }
+        section, details, #selection { background: white; border: 1px solid #d6e0ea; border-radius: 12px; overflow: hidden; }
+        .bar { padding: 0 16px; height: 48px; border-bottom: 1px solid #e6ecf2; }
+        button { font: inherit; color: inherit; cursor: pointer; }
+        .control { background: white; border: 1px solid #cad7e4; border-radius: 6px; font-size: 13px; padding: 5px 10px; }
+        .control:hover { background: #eef5fc; }
+        .control[aria-pressed="true"] { color: #155293; background: #e8f2ff; border-color: #aac9ed; }
+        @media (max-width: 1000px) {
+            #assembly .bar { padding: 0 8px; gap: 4px; }
+            #assembly .control { padding: 5px 6px; font-size: 12px; }
         }
-        #graph-canvas { position: absolute; top: 0; left: 0; z-index: 1; }
-        .node-container {
-            position: absolute; width: 100px; height: 100px; border-radius: 50%;
-            border: 3px solid #333; background: white; cursor: move; z-index: 10;
-            overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+        #selection { margin-bottom: 12px; padding: 8px 14px; min-height: 51px; justify-content: space-between; }
+        #details { flex-wrap: wrap; gap: 6px 18px; font-variant-numeric: tabular-nums; }
+        .key { display: inline-flex; gap: 6px; align-items: center; font-weight: 650; }
+        .key::before { content: ""; width: 12px; height: 12px; background: var(--color); border-radius: 50%; }
+        #assembly { display: flex; flex-direction: column; }
+        #structure, #network { position: relative; overflow: hidden; }
+        #structure { flex: 1; min-height: 220px; }
+        #network { height: clamp(440px, min(55vw, 100vh - 218px), 890px); }
+        .hint { margin: 0; padding: 7px; text-align: center; font-size: 12px; color: #516880; }
+        #container { position: absolute; transform-origin: top left; }
+        #graph-canvas, .node-container, .edge-label { position: absolute; }
+        #graph-canvas { inset: 0; }
+        .node-container { border: 2px solid #546f89; border-radius: 50%; background: white; cursor: grab; z-index: 2;
+                          box-shadow: 0 2px 6px #14375322; touch-action: none; user-select: none; }
+        .node-container:active { cursor: grabbing; }
+        .node-container:hover { border-color: #10768c; }
+        .node-container.selected { border: 4px solid var(--color); box-shadow: 0 0 0 4px #dce8f4; }
+        .node-viewer { width: 100%; height: 100%; border-radius: 50%; pointer-events: none; }
+        .node-label { position: absolute; bottom: -3px; right: -3px; border-radius: 50%; background: var(--color,#304963);
+                      color: white; font: bold 15px/23px Arial,sans-serif; text-align: center; width: 23px; }
+        .edge-label { color: #223b52; font: 600 14px/18px Arial,sans-serif; border-radius: 4px; background: #fffffff2;
+                      border: none; padding: 0 3px; transform: translate(-50%, -50%); }
+        .edge-label:hover, .edge-label.selected { color: white; background: #193b5b; z-index: 3; }
+        #thumbnails { position: fixed; top: -150px; width: 110px; height: 110px; }
+        #error { color: #a23715; padding: 16px; }
+        details { margin-top: 14px; }
+        summary { padding: 12px 16px; cursor: pointer; font-weight: 600; }
+        .table-wrap { overflow: auto; max-height: 360px; }
+        table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+        th, td { padding: 7px 16px; text-align: right; white-space: nowrap; border-top: 1px solid #e3eaf1; }
+        th { position: sticky; top: 0; background: #edf3fa; }
+        th:first-child, td:first-child { text-align: left; }
+        tbody tr { cursor: pointer; }
+        tbody tr:hover, tr.selected { background: #e6f4fb; }
+        @media (max-width: 760px) {
+            body { padding: 10px; }
+            #workspace { grid-template-columns: 1fr; gap: 8px; }
+            #structure { height: 32vh; flex: auto; }
+            #network { height: 82vw; }
+            .bar { height: 42px; padding: 0 10px; }
+            header { gap: 4px; margin-bottom: 8px; }
+            #selection { font-size: 13px; padding: 8px; }
+            #clear { flex-shrink: 0; }
         }
-        .node-container:hover { border-color: #BC3C29; box-shadow: 0 4px 16px rgba(188,60,41,0.35); }
-        .node-viewer { width: 100%; height: 100%; border-radius: 50%; }
-        .node-label {
-            position: absolute; bottom: -24px; left: 50%; transform: translateX(-50%);
-            font-size: 12px; font-weight: bold; white-space: nowrap;
-            background: rgba(255,255,255,0.92); padding: 2px 6px; border-radius: 3px;
-        }
-        .edge-label {
-            position: absolute; font-size: 11px; font-weight: bold; color: #BC3C29;
-            background: rgba(255,255,255,0.92); padding: 1px 4px; border-radius: 3px;
-            z-index: 5; pointer-events: none; transform: translate(-50%, -50%);
-        }
-        #legend {
-            position: absolute; top: 10px; right: 10px; width: 280px; max-height: 900px;
-            overflow: auto; z-index: 100; background: rgba(255,255,255,0.96);
-            border: 1px solid #ddd; border-radius: 5px; padding: 10px; font-size: 12px;
-        }
-        #legend h3 { margin: 0 0 8px; font-size: 14px; }
-        .legend-item { display: flex; gap: 8px; align-items: center; cursor: pointer; padding: 3px 2px; }
-        .legend-item:hover { background: #f6f6f6; }
-        .legend-color { width: 22px; height: 3px; flex: 0 0 auto; }
-        .legend-dg { color: #BC3C29; font-size: 11px; }
-        #info { text-align: center; color: #666; margin-top: 10px; font-size: 13px; }
-        #tooltip {
-            position: absolute; display: none; z-index: 1000; max-width: 320px;
-            background: rgba(0,0,0,0.85); color: white; padding: 8px 12px; border-radius: 4px; font-size: 12px;
-        }
-        #graph-canvas.edge-hover { cursor: pointer; }
-        #scores { width: 1400px; margin: 16px auto 0; border-collapse: collapse; background: white; font-size: 13px; }
-        #scores caption { text-align: left; font-weight: bold; padding: 8px 4px; }
-        #scores th, #scores td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: left; }
-        #scores td.num, #scores th.num { text-align: right; font-variant-numeric: tabular-nums; }
-        #complex-modal {
-            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6);
-            z-index: 2000; justify-content: center; align-items: center;
-        }
-        #complex-modal.visible { display: flex; }
-        #complex-modal-content {
-            background: white; border-radius: 8px; width: 900px; max-width: 95%; height: 700px;
-            max-height: 95%; display: flex; flex-direction: column; overflow: hidden;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.4);
-        }
-        #complex-modal-header, #complex-modal-footer {
-            padding: 12px 16px; background: #f9f9f9; display: flex; justify-content: space-between; gap: 16px; align-items: center;
-        }
-        #complex-modal-header { border-bottom: 1px solid #ddd; }
-        #complex-modal-footer { border-top: 1px solid #ddd; font-size: 12px; color: #444; flex-wrap: wrap; justify-content: flex-start; }
-        #complex-modal-title { font-weight: bold; }
-        #complex-modal-close {
-            background: #BC3C29; color: white; border: none; border-radius: 4px;
-            width: 30px; height: 30px; cursor: pointer; font-size: 18px;
-        }
-        #complex-viewer { flex: 1; position: relative; }
-        .chain-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
     </style>
 </head>
 <body>
-    <h1>Struct2PPI-RAPID</h1>
-    <p class="subtitle">__SUBTITLE__</p>
-    <div id="container">
-        <canvas id="graph-canvas"></canvas>
-        <div id="legend">
-            <h3>Interfaces by binding strength</h3>
-            <div id="legend-items"></div>
-        </div>
+    <header>
+        <h1>__TITLE__</h1>
+        <span id="subtitle">__SUBTITLE__</span>
+    </header>
+    <div id="selection">
+        <div id="details" aria-live="polite"></div>
+        <button id="clear" class="control" hidden>Clear selection</button>
     </div>
-    <div id="info"></div>
-    <table id="scores">
-        <caption>Interface scores. Kd is calculated from ΔG at 25 °C.</caption>
-        <thead>
-            <tr>
-                <th>Pair</th>
-                <th class="num">Contacts</th>
-                <th class="num">ΔG (kcal/mol)</th>
-                <th class="num">Kd at 25 °C (M)</th>
-                <th>Status</th>
-            </tr>
-        </thead>
-        <tbody></tbody>
-    </table>
-    <div id="tooltip"></div>
-    <div id="complex-modal">
-        <div id="complex-modal-content">
-            <div id="complex-modal-header">
-                <div id="complex-modal-title"></div>
-                <button id="complex-modal-close" title="Close">&times;</button>
+    <main id="workspace">
+        <section id="assembly">
+            <div class="bar">
+                <h2>3D structure</h2>
+                <div>
+                    <button class="control" id="focus" hidden>Interface</button>
+                    <button class="control" id="reset">Full view</button>
+                </div>
             </div>
-            <div id="complex-viewer"></div>
-            <div id="complex-modal-footer"></div>
+            <div id="structure"></div>
+            <p class="hint">Drag to rotate · Scroll to zoom</p>
+        </section>
+        <section>
+            <div class="bar"><h2>Interaction network</h2><span class="muted">ΔG (kcal/mol)</span></div>
+            <div id="network">
+                <div id="container"><canvas id="graph-canvas"></canvas></div>
+            </div>
+            <p class="hint">Drag nodes to rearrange · Double-click a node to highlight a chain</p>
+        </section>
+    </main>
+    <details>
+        <summary>Interface scores</summary>
+        <div class="table-wrap">
+            <table id="scores">
+                <thead><tr><th>Chains</th><th>Contacts</th><th>ΔG (kcal/mol)</th><th>Kd at 25 °C (M)</th><th>Status</th></tr></thead>
+                <tbody></tbody>
+            </table>
         </div>
-    </div>
+    </details>
+    <div id="thumbnails" aria-hidden="true"></div>
     <script id="struct2ppi-data" type="application/json">__DATA__</script>
     <script>
         const data = JSON.parse(document.getElementById("struct2ppi-data").textContent);
-        const nodes = data.nodes;
-        const edges = data.edges;
+        const {nodes, edges, nodeSize} = data;
         const nodeById = Object.fromEntries(nodes.map(node => [node.id, node]));
         const container = document.getElementById("container");
         const canvas = document.getElementById("graph-canvas");
         const ctx = canvas.getContext("2d");
-        const tooltip = document.getElementById("tooltip");
-        const nodeSize = data.nodeSize;
-        canvas.width = data.width;
-        canvas.height = data.height;
-        container.style.width = data.width + "px";
-        container.style.height = data.height + "px";
+        const host = document.getElementById("structure");
+        const details = document.getElementById("details");
+        const clearButton = document.getElementById("clear");
+        const resetButton = document.getElementById("reset");
+        const focusButton = document.getElementById("focus");
+        const tints = ["#80b3fa", "#ffae79"];
+        const colors = ["#1460dc", "#e75115"];
+        const palette = ["#357cb9", "#25a59f", "#97c9ee", "#559ada", "#69cbb9", "#617dc2"];
+        const models = new Map();
+        let viewer, selectedEdge = null, selectedIds = [];
+        const fmtDg = value => Number.isFinite(value) ? value.toFixed(2) : "N/A";
+        const fmtKd = value => Number.isFinite(value) ? value.toExponential(2) : "N/A";
+        const summary = document.getElementById("subtitle");
+        summary.textContent += " · " + nodes.length + (nodes.length === 1 ? " chain" : " chains") +
+            " · " + edges.length + (edges.length === 1 ? " interface" : " interfaces");
 
-        function fmtDg(value) {
-            return value === null || Number.isNaN(value) ? "N/A" : value.toFixed(2);
+        let focused = false;
+        // Keep the deposited coordinates for every chain in the same viewer.
+        function styleAssembly() {
+            nodes.forEach((node, i) => {
+                const index = selectedIds.indexOf(node.id);
+                const model = models.get(node.id);
+                if (index >= 0 && selectedEdge) {
+                    const residues = new Set(selectedEdge.site[index]);
+                    // Reapply even if this chain was also part of the previous interface.
+                    model.setStyle({}, {cartoon: {color: tints[index], opacity: 0.79}});
+                    model.setStyle({predicate: atom => residues.has(atom.rescode)}, {
+                        cartoon: {color: colors[index], opacity: 0.79}, stick: {color: colors[index], radius: 0.19}
+                    });
+                    node.color = tints[index];
+                } else {
+                    const cartoon = index >= 0 ? {color: colors[index]} :
+                        selectedIds.length ? {color: "#91a9c1", opacity: focused ? 0.19 : 0.5} : {color: palette[i % palette.length]};
+                    if (node.color !== cartoon.color || node.opacity !== cartoon.opacity) {
+                        model.setStyle({}, {cartoon});
+                        node.color = cartoon.color;
+                        node.opacity = cartoon.opacity;
+                    }
+                }
+            });
+            viewer.render();
         }
-        function fmtKd(value) {
-            return value === null || Number.isNaN(value) ? "N/A" : value.toExponential(2);
+        function fitCamera() {
+            const aspect = host.clientWidth / host.clientHeight;
+            if (focused) {
+                viewer.zoomTo({predicate: atom => Boolean(atom.style.stick)});
+                viewer.setView([...viewer.getView().slice(0, 4), ...selectedEdge.rotation]);
+                viewer.zoom(0.84 * Math.min(1, aspect));
+                return;
+            }
+            const {center, quaternion, span} = data.camera;
+            viewer.zoomTo();
+            const view = viewer.getView();
+            viewer.setView([...center.map(x => -x), view[3], ...quaternion]);
+            // zoomTo fits a bounding sphere to the height. Fit the projected width as well.
+            const diameter = Math.max(10, data.camera.diameter);
+            viewer.zoom(0.92 * diameter / Math.max(span[1], span[0] / aspect, 10));
         }
-        const sortedEdges = edges.slice().sort((a, b) => {
-            const left = a.dg === null ? Infinity : a.dg;
-            const right = b.dg === null ? Infinity : b.dg;
-            return left - right;
-        });
-
-        document.getElementById("info").textContent =
-            nodes.length + " chains · " + edges.length + " interfaces · drag a node · " +
-            "click an edge for the pair · double-click a node for the chain";
-
-        const nodeElements = {};
-        const edgeLabels = {};
-        let dragged = null;
-        let dragOffset = {x: 0, y: 0};
+        function showStructure(closeUp, refit = true) {
+            if (!viewer) return;
+            focused = closeUp && Boolean(selectedEdge);
+            focusButton.setAttribute("aria-pressed", String(focused));
+            resetButton.setAttribute("aria-pressed", String(Boolean(selectedEdge) && !focused));
+            styleAssembly();
+            if (refit) fitCamera();
+        }
+        function initViewers() {
+            try {
+                if (!window.$3Dmol) throw new Error("3Dmol.js unavailable");
+                viewer = $3Dmol.createViewer(host, {backgroundColor: "white", disableFog: true});
+                nodes.forEach(node => models.set(node.id, viewer.addModel(node.pdb, "pdb")));
+                showStructure(false);
+            } catch (error) {
+                console.error(error);
+                viewer = null;
+                host.innerHTML = '<p id="error">Unable to load the 3D structure. Check your internet connection and WebGL support, then reload.</p>';
+                resetButton.disabled = true;
+                return;
+            }
+            // Reuse a single renderer for previews to avoid exhausting browser WebGL contexts.
+            const preview = $3Dmol.createViewer("thumbnails", {backgroundColor: "white"});
+            let i = 0;
+            function thumbnail() {
+                const node = nodes[i++];
+                preview.clear();
+                preview.addModel(node.pdb, "pdb");
+                preview.setStyle({}, {cartoon: {color: "spectrum"}});
+                preview.zoomTo();
+                preview.render();
+                node.image.src = preview.pngURI();
+                if (i < nodes.length) requestAnimationFrame(thumbnail);
+            }
+            requestAnimationFrame(thumbnail);
+        }
+        function select(ids, edge = null) {
+            selectedIds = ids;
+            selectedEdge = edge;
+            details.replaceChildren();
+            clearButton.hidden = !ids.length;
+            if (!ids.length) {
+                details.textContent = edges.length ? "Select an edge or ΔG value to zoom in and show contacting residues as sticks." :
+                    "No interfaces at this cutoff. Double-click a node to highlight its chain.";
+            }
+            ids.forEach((id, i) => {
+                const key = document.createElement("span");
+                key.className = "key";
+                key.style.setProperty("--color", colors[i]);
+                key.textContent = "Chain " + id;
+                key.title = nodeById[id].label;
+                details.append(key);
+            });
+            function metric(text) {
+                const span = document.createElement("span");
+                span.textContent = text;
+                details.append(span);
+            }
+            if (edge) {
+                metric("ΔG " + fmtDg(edge.dg) + " kcal/mol");
+                metric(edge.contacts + " residue contacts");
+                metric("Kd " + fmtKd(edge.kd) + " M at 25 °C");
+            } else if (ids.length) {
+                const node = nodeById[ids[0]];
+                metric(node.label);
+                metric(node.degree + " interfaces");
+            }
+            nodes.forEach(node => {
+                const index = ids.indexOf(node.id);
+                node.element.classList.toggle("selected", index >= 0);
+                if (index >= 0) node.element.style.setProperty("--color", colors[index]);
+                else node.element.style.removeProperty("--color");
+            });
+            edges.forEach(e => {
+                e.label.classList.toggle("selected", e === edge);
+                e.row.classList.toggle("selected", e === edge);
+            });
+            drawEdges();
+            focusButton.hidden = !edge || !viewer;
+            showStructure(Boolean(edge), Boolean(edge) || focused);
+        }
+        const showPair = edge => select([edge.chain1, edge.chain2], edge);
+        focusButton.onclick = () => showStructure(true);
+        clearButton.onclick = () => select([]);
+        resetButton.onclick = () => showStructure(false);
+        document.addEventListener("keydown", event => { if (event.key === "Escape") select([]); });
 
         function center(node) {
             return {x: node.x + nodeSize / 2, y: node.y + nodeSize / 2};
         }
         function drawEdges() {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
-            edges.forEach(edge => {
-                const n1 = nodeById[edge.chain1];
-                const n2 = nodeById[edge.chain2];
-                if (!n1 || !n2) return;
-                const a = center(n1);
-                const b = center(n2);
+            function stroke(edge) {
+                const a = center(nodeById[edge.chain1]);
+                const b = center(nodeById[edge.chain2]);
                 ctx.beginPath();
                 ctx.moveTo(a.x, a.y);
+                ctx.lineTo(edge.point.x, edge.point.y);
                 ctx.lineTo(b.x, b.y);
-                ctx.strokeStyle = edge.color;
-                ctx.lineWidth = edge.width;
+                ctx.strokeStyle = edge === selectedEdge ? "#193b5b" : edge.color;
+                ctx.lineWidth = edge === selectedEdge ? 7 : edge.width * 0.65;
                 ctx.stroke();
-                const label = edgeLabels[edge.chain1 + "|" + edge.chain2];
-                if (label) {
-                    label.style.left = ((a.x + b.x) / 2) + "px";
-                    label.style.top = ((a.y + b.y) / 2) + "px";
-                }
-            });
+            }
+            ctx.globalAlpha = selectedIds.length ? 0.26 : 0.9;
+            edges.forEach(stroke);
+            ctx.globalAlpha = 1;
+            if (selectedEdge) stroke(selectedEdge);
         }
-        function createNodes() {
-            nodes.forEach(node => {
-                const div = document.createElement("div");
-                div.className = "node-container";
+        function positionLabel(edge, point) {
+            edge.point = point;
+            edge.label.style.left = point.x + "px";
+            edge.label.style.top = point.y + "px";
+        }
+        function placeLabels() {
+            const occupied = [];
+            const centers = nodes.map(center);
+            function free(x, y) {
+                if (x < 22 || y < 10 || x > data.width - 22 || y > data.height - 10) return false;
+                if (occupied.some(p => Math.abs(x - p.x) < 44 && Math.abs(y - p.y) < 21)) return false;
+                // Keep the label clear of both the circular preview and its chain ID.
+                return !centers.some(p =>
+                    Math.hypot(Math.max(0, Math.abs(x - p.x) - 20), Math.max(0, Math.abs(y - p.y) - 9)) < nodeSize / 2 + 1 ||
+                    (Math.abs(x - p.x - 30) < 33 && Math.abs(y - p.y - 30) < 21));
+            }
+            // Give short edges first choice. If the straight line is blocked,
+            // route both the visible line and its click target through the label.
+            const segments = edges.map(edge => {
+                const a = center(nodeById[edge.chain1]), b = center(nodeById[edge.chain2]);
+                const dx = b.x - a.x, dy = b.y - a.y;
+                return {edge, a, dx, dy, length: Math.max(1, Math.hypot(dx, dy))};
+            });
+            for (const {edge, a, dx, dy, length} of segments.sort((a, b) => a.length - b.length)) {
+                const mid = {x: a.x + dx / 2, y: a.y + dy / 2};
+                let point = mid;
+                search: for (const offset of [0, 24, -24, 48, -48, 72, -72]) {
+                    for (let i = 0; i < length / 12; i++) {
+                        const t = (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 12;
+                        const x = mid.x + (dx * t - dy * offset) / length;
+                        const y = mid.y + (dy * t + dx * offset) / length;
+                        if (free(x, y)) { point = {x, y}; break search; }
+                    }
+                }
+                occupied.push(point);
+                positionLabel(edge, point);
+            }
+        }
+        function canvasPoint(event) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: (event.clientX - rect.left) * (canvas.width / rect.width),
+                y: (event.clientY - rect.top) * (canvas.height / rect.height)
+            };
+        }
+        function createNode(node) {
+            const div = document.createElement("div");
+            div.className = "node-container";
+            div.style.width = div.style.height = nodeSize + "px";
+            div.title = "Chain " + node.id + " · " + node.label + " · " + node.degree + " interfaces · " +
+                node.contacts + " residue contacts";
+            const image = new Image();
+            image.className = "node-viewer";
+            image.alt = "";
+            const label = document.createElement("span");
+            label.className = "node-label";
+            label.textContent = node.id;
+            div.append(image, label);
+            container.append(div);
+            node.image = image;
+            node.element = div;
+            function position() {
                 div.style.left = node.x + "px";
                 div.style.top = node.y + "px";
-                div.style.width = nodeSize + "px";
-                div.style.height = nodeSize + "px";
-                const viewer = document.createElement("div");
-                viewer.className = "node-viewer";
-                viewer.id = "viewer-" + node.id;
-                div.appendChild(viewer);
-                const label = document.createElement("div");
-                label.className = "node-label";
-                label.textContent = node.id;
-                div.appendChild(label);
-                div.addEventListener("mousedown", event => {
-                    dragged = node;
-                    const rect = div.getBoundingClientRect();
-                    dragOffset.x = event.clientX - rect.left;
-                    dragOffset.y = event.clientY - rect.top;
-                    div.style.zIndex = 100;
-                });
-                div.addEventListener("dblclick", event => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    showSingle(node);
-                });
-                div.addEventListener("mouseenter", () => {
-                    tooltip.innerHTML = "<b>Chain " + node.id + "</b><br>" + node.label +
-                        "<br>Interfaces: " + node.degree + "<br>Residue contacts: " + node.contacts;
-                    tooltip.style.display = "block";
-                });
-                div.addEventListener("mousemove", event => {
-                    tooltip.style.left = (event.pageX + 14) + "px";
-                    tooltip.style.top = (event.pageY + 14) + "px";
-                });
-                div.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
-                container.appendChild(div);
-                nodeElements[node.id] = div;
-            });
-        }
-        function createEdgeLabels() {
-            edges.forEach(edge => {
-                if (edge.dg === null) return;
-                const n1 = nodeById[edge.chain1];
-                const n2 = nodeById[edge.chain2];
-                const label = document.createElement("div");
-                label.className = "edge-label";
-                label.textContent = fmtDg(edge.dg);
-                label.title = "ΔG (kcal/mol)";
-                const a = center(n1);
-                const b = center(n2);
-                label.style.left = ((a.x + b.x) / 2) + "px";
-                label.style.top = ((a.y + b.y) / 2) + "px";
-                container.appendChild(label);
-                edgeLabels[edge.chain1 + "|" + edge.chain2] = label;
-            });
-        }
-        function initViewers() {
-            if (!window.$3Dmol) return;
-            nodes.forEach(node => {
-                const element = document.getElementById("viewer-" + node.id);
-                if (!element || !node.pdb) return;
-                const viewer = $3Dmol.createViewer(element, {backgroundColor: "white"});
-                viewer.addModel(node.pdb, "pdb");
-                viewer.setStyle({}, {cartoon: {color: "spectrum"}});
-                viewer.zoomTo();
-                viewer.zoom(0.8);
-                viewer.render();
-            });
-        }
-        function createLegend() {
-            const host = document.getElementById("legend-items");
-            sortedEdges.forEach(edge => {
-                const item = document.createElement("div");
-                item.className = "legend-item";
-                item.innerHTML = '<div class="legend-color" style="background:' + edge.color + '"></div>' +
-                    '<div><div>' + edge.chain1 + "–" + edge.chain2 + "</div>" +
-                    '<div class="legend-dg">ΔG ' + fmtDg(edge.dg) + " kcal/mol</div></div>";
-                item.addEventListener("click", () => showPair(edge));
-                host.appendChild(item);
-            });
-        }
-        function fillTable() {
-            const body = document.querySelector("#scores tbody");
-            sortedEdges.forEach(edge => {
-                const tr = document.createElement("tr");
-                tr.innerHTML = "<td>" + edge.chain1 + ":" + edge.chain2 + "</td>" +
-                    '<td class="num">' + edge.contacts + "</td>" +
-                    '<td class="num">' + fmtDg(edge.dg) + "</td>" +
-                    '<td class="num">' + fmtKd(edge.kd) + "</td>" +
-                    "<td>" + (edge.status || "") + "</td>";
-                tr.style.cursor = "pointer";
-                tr.addEventListener("click", () => showPair(edge));
-                body.appendChild(tr);
-            });
-        }
-        document.addEventListener("mousemove", event => {
-            if (!dragged) return;
-            const rect = container.getBoundingClientRect();
-            let x = event.clientX - rect.left - dragOffset.x;
-            let y = event.clientY - rect.top - dragOffset.y;
-            x = Math.max(0, Math.min(x, container.clientWidth - nodeSize));
-            y = Math.max(0, Math.min(y, container.clientHeight - nodeSize));
-            dragged.x = x;
-            dragged.y = y;
-            const div = nodeElements[dragged.id];
-            div.style.left = x + "px";
-            div.style.top = y + "px";
-            drawEdges();
-        });
-        document.addEventListener("mouseup", () => {
-            if (!dragged) return;
-            nodeElements[dragged.id].style.zIndex = 10;
-            dragged = null;
-        });
-
-        const modal = document.getElementById("complex-modal");
-        const modalTitle = document.getElementById("complex-modal-title");
-        const modalFooter = document.getElementById("complex-modal-footer");
-        const viewerHost = document.getElementById("complex-viewer");
-        let complexViewer = null;
-        function openViewer(title, footer, models) {
-            modalTitle.textContent = title;
-            modalFooter.innerHTML = footer;
-            modal.classList.add("visible");
-            viewerHost.innerHTML = "";
-            if (!window.$3Dmol) return;
-            complexViewer = $3Dmol.createViewer(viewerHost, {backgroundColor: "white"});
-            models.forEach(model => {
-                if (model.pdb) complexViewer.addModel(model.pdb, "pdb");
-            });
-            models.forEach(model => {
-                if (model.pdb) complexViewer.setStyle({chain: model.chain}, {cartoon: {color: model.color}});
-            });
-            complexViewer.zoomTo();
-            complexViewer.render();
-            setTimeout(() => { if (complexViewer) complexViewer.resize(); }, 50);
-        }
-        function showSingle(node) {
-            openViewer(
-                "Chain " + node.id,
-                '<span><span class="chain-swatch" style="background:#4363d8"></span><b>' + node.id +
-                    "</b> " + node.label + "</span><span>Interfaces: <b>" + node.degree + "</b></span>",
-                [{pdb: node.pdb, chain: node.id, color: "#4363d8"}]
-            );
-        }
-        function showPair(edge) {
-            const n1 = nodeById[edge.chain1];
-            const n2 = nodeById[edge.chain2];
-            openViewer(
-                "Complex " + edge.chain1 + "–" + edge.chain2,
-                '<span><span class="chain-swatch" style="background:#4363d8"></span><b>' + edge.chain1 + "</b> " + edge.label1 + "</span>" +
-                '<span><span class="chain-swatch" style="background:#BC3C29"></span><b>' + edge.chain2 + "</b> " + edge.label2 + "</span>" +
-                "<span>Contacts: <b>" + edge.contacts + "</b></span>" +
-                "<span>ΔG: <b>" + fmtDg(edge.dg) + "</b> kcal/mol</span>" +
-                "<span>Kd at 25 °C: <b>" + fmtKd(edge.kd) + "</b> M</span>",
-                [
-                    {pdb: n1 && n1.pdb, chain: edge.chain1, color: "#4363d8"},
-                    {pdb: n2 && n2.pdb, chain: edge.chain2, color: "#BC3C29"}
-                ]
-            );
-        }
-        function closeModal() {
-            modal.classList.remove("visible");
-            if (complexViewer) {
-                try { complexViewer.clear(); } catch (err) {}
-                complexViewer = null;
             }
-            viewerHost.innerHTML = "";
+            position();
+            let offset;
+            div.onpointerdown = event => {
+                if (event.button !== 0) return;
+                div.setPointerCapture(event.pointerId);
+                const point = canvasPoint(event);
+                offset = {x: point.x - node.x, y: point.y - node.y};
+            };
+            div.onpointermove = event => {
+                if (!div.hasPointerCapture(event.pointerId)) return;
+                const point = canvasPoint(event);
+                node.x = Math.max(0, Math.min(point.x - offset.x, data.width - nodeSize));
+                node.y = Math.max(0, Math.min(point.y - offset.y, data.height - nodeSize));
+                position();
+                // Reflow all labels once on release instead of during every pointer event.
+                for (const edge of edges) {
+                    if (edge.chain1 !== node.id && edge.chain2 !== node.id) continue;
+                    const a = center(nodeById[edge.chain1]), b = center(nodeById[edge.chain2]);
+                    positionLabel(edge, {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2});
+                }
+                drawEdges();
+            };
+            div.onlostpointercapture = () => { placeLabels(); drawEdges(); };
+            div.ondblclick = () => select([node.id]);
         }
-        document.getElementById("complex-modal-close").addEventListener("click", closeModal);
-        modal.addEventListener("click", event => { if (event.target === modal) closeModal(); });
-        document.addEventListener("keydown", event => {
-            if (event.key === "Escape") closeModal();
-        });
+        function createInterface(edge) {
+            const label = document.createElement("button");
+            label.className = "edge-label";
+            label.textContent = fmtDg(edge.dg);
+            edge.title = edge.chain1 + "–" + edge.chain2 + " · " + edge.contacts + " contacts · ΔG " +
+                fmtDg(edge.dg) + " kcal/mol";
+            label.title = edge.title;
+            label.setAttribute("aria-label", edge.title);
+            label.onclick = () => showPair(edge);
+            container.append(label);
+            edge.label = label;
+            const row = document.querySelector("#scores tbody").insertRow();
+            for (const value of [edge.chain1 + "–" + edge.chain2, edge.contacts, fmtDg(edge.dg), fmtKd(edge.kd), edge.status]) {
+                row.insertCell().textContent = value;
+            }
+            row.onclick = () => {
+                showPair(edge);
+                document.getElementById("selection").scrollIntoView({block: "nearest"});
+            };
+            edge.row = row;
+        }
         function pointDistance(px, py, x1, y1, x2, y2) {
             const dx = x2 - x1;
             const dy = y2 - y1;
@@ -890,7 +1025,8 @@ _PAGE = """<!DOCTYPE html>
                 if (!n1 || !n2) return;
                 const a = center(n1);
                 const b = center(n2);
-                const dist = pointDistance(mx, my, a.x, a.y, b.x, b.y);
+                const {x, y} = edge.point;
+                const dist = Math.min(pointDistance(mx, my, a.x, a.y, x, y), pointDistance(mx, my, x, y, b.x, b.y));
                 const limit = Math.max(edge.width, 4) + 4;
                 if (dist <= limit && dist < bestDist) {
                     best = edge;
@@ -899,45 +1035,41 @@ _PAGE = """<!DOCTYPE html>
             });
             return best;
         }
-        function canvasPoint(event) {
-            const rect = canvas.getBoundingClientRect();
-            return {
-                x: (event.clientX - rect.left) * (canvas.width / rect.width),
-                y: (event.clientY - rect.top) * (canvas.height / rect.height)
-            };
+        function hit(event) {
+            const point = canvasPoint(event);
+            return edgeAt(point.x, point.y);
         }
-        canvas.addEventListener("click", event => {
-            const point = canvasPoint(event);
-            const edge = edgeAt(point.x, point.y);
+        canvas.onclick = event => {
+            const edge = hit(event);
             if (edge) showPair(edge);
-        });
-        canvas.addEventListener("mousemove", event => {
-            const point = canvasPoint(event);
-            const edge = edgeAt(point.x, point.y);
-            if (!edge) {
-                canvas.classList.remove("edge-hover");
-                if (!dragged) tooltip.style.display = "none";
-                return;
-            }
-            canvas.classList.add("edge-hover");
-            tooltip.innerHTML = "<b>" + edge.chain1 + "–" + edge.chain2 + "</b><br>" +
-                edge.label1 + " · " + edge.label2 + "<br>Contacts: " + edge.contacts +
-                "<br>ΔG: " + fmtDg(edge.dg) + " kcal/mol<br><i>Click to view the pair</i>";
-            tooltip.style.display = "block";
-            tooltip.style.left = (event.pageX + 14) + "px";
-            tooltip.style.top = (event.pageY + 14) + "px";
-        });
-        canvas.addEventListener("mouseleave", () => {
-            canvas.classList.remove("edge-hover");
-            tooltip.style.display = "none";
-        });
+            else select([]);
+        };
+        canvas.onmousemove = event => {
+            const edge = hit(event);
+            canvas.style.cursor = edge ? "pointer" : "";
+            canvas.title = edge ? edge.title : "";
+        };
 
-        createNodes();
-        createEdgeLabels();
-        drawEdges();
-        createLegend();
-        fillTable();
-        setTimeout(initViewers, 100);
+        canvas.width = data.width;
+        canvas.height = data.height;
+        container.style.width = data.width + "px";
+        container.style.height = data.height + "px";
+        nodes.forEach(createNode);
+        edges.forEach(createInterface);
+        placeLabels();
+        select([]);
+        const network = document.getElementById("network");
+        new ResizeObserver(() => {
+            const scale = Math.min(network.clientWidth / data.width, network.clientHeight / data.height);
+            container.style.transform = "scale(" + scale + ")";
+            container.style.left = (network.clientWidth - data.width * scale) / 2 + "px";
+            container.style.top = (network.clientHeight - data.height * scale) / 2 + "px";
+            if (viewer) {
+                viewer.resize();
+                fitCamera();
+            }
+        }).observe(network);
+        initViewers();
     </script>
 </body>
 </html>
