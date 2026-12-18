@@ -38,7 +38,6 @@ _T_25C = 298.15
 _CANVAS_W = 1100
 _CANVAS_H = 900
 _NODE = 82
-_EDGE_COLORS = ["#258d96", "#6382c6", "#8764b4", "#d18b3f", "#339ac2", "#42a880"]
 
 
 class _ChainSelect(Select):
@@ -521,7 +520,7 @@ def _view_payload(
         for chain in chains
     }
     edge_rows = []
-    for index, (chain1, chain2) in enumerate(edges):
+    for chain1, chain2 in edges:
         row = by_pair[(chain1, chain2)]
         contacts = int(row.get("residue_contacts") or 0)
         delta_g = float(row["delta_g_kcal_mol"]) if _finite(row.get("delta_g_kcal_mol")) else None
@@ -545,7 +544,6 @@ def _view_payload(
                 "interface_residues": interface if interface != "" else None,
                 "status": row.get("status") or "",
                 "error": row.get("error") or "",
-                "color": _EDGE_COLORS[index % len(_EDGE_COLORS)],
                 "width": min(2 + math.log1p(contacts), 8),
             }
         )
@@ -725,8 +723,9 @@ _PAGE = """<!DOCTYPE html>
         #structure, #network { position: relative; overflow: hidden; }
         #structure { flex: 1; min-height: 220px; }
         #assembly-viewer, #highlight-viewer { position: absolute; inset: 0; }
-        #assembly-viewer.faded { opacity: 0.10; }
-        #highlight-viewer { pointer-events: none; }
+        #highlight-viewer { pointer-events: none; visibility: hidden; }
+        #structure.focused #assembly-viewer { opacity: 0.10; }
+        #structure.focused #highlight-viewer { visibility: visible; }
         #network { height: clamp(440px, min(55vw, 100vh - 218px), 890px); }
         .hint { margin: 0; padding: 7px; text-align: center; font-size: 12px; color: #516880; }
         #container { position: absolute; transform-origin: top left; }
@@ -845,10 +844,10 @@ _PAGE = """<!DOCTYPE html>
             item.style.setProperty("--color", elements[symbol]);
             atomKey.append(item);
         }
-        const palette = ["#357cb9", "#25a59f", "#97c9ee", "#559ada", "#69cbb9", "#617dc2"];
+        const neutralColor = "#a3adba";
         const models = new Map();
         const assemblyHost = document.getElementById("assembly-viewer");
-        let viewer, highlightViewer, selectedEdge = null, selectedIds = [];
+        let viewer, highlightViewer, preview, selectedEdge = null, selectedIds = [];
         const fmtDg = value => Number.isFinite(value) ? value.toFixed(2) : "N/A";
         const fmtKd = value => Number.isFinite(value) ? value.toExponential(2) : "N/A";
         const summary = document.getElementById("subtitle");
@@ -861,11 +860,11 @@ _PAGE = """<!DOCTYPE html>
             const index = selectedIds.indexOf(atom.chain);
             return index >= 0 && selectedEdge.site[index].includes(atom.rescode);
         }
-        function styleInterface(model, index) {
+        function styleInterface(renderer, model, index) {
             const color = colors[index];
             const cartoon = {color, opacity: 1};
             const sidechain = atom => inSite(atom) && !backbone.has(atom.atom) && atom.elem !== "H";
-            model.setStyle({}, {cartoon: {color: tints[index], opacity: 0.88}});
+            model.setStyle({}, {cartoon: {color: tints[index], opacity: focused ? 0.88 : 1}});
             model.setStyle({predicate: inSite}, {cartoon});
             model.setStyle({predicate: sidechain}, {
                 cartoon,
@@ -876,24 +875,32 @@ _PAGE = """<!DOCTYPE html>
             for (const cb of atoms) {
                 if (cb.atom !== "CB" || !inSite(cb)) continue;
                 const ca = cb.bonds.map(i => atoms[i]).find(a => a.atom === "CA" && a.rescode === cb.rescode);
-                if (ca) highlightViewer.addCylinder({start: ca, end: cb, color, radius: 0.19, fromCap: 2, toCap: 2});
+                if (ca) renderer.addCylinder({start: ca, end: cb, color, radius: 0.19, fromCap: 2, toCap: 2});
             }
         }
+        let overviewHighlights = [];
         function styleAssembly() {
-            // 3Dmol depth-tests translucent cartoons together. Composite the context
-            // separately so a faded foreground chain cannot mask a selected ribbon.
-            assemblyHost.classList.toggle("faded", selectedIds.length > 0);
+            // Only the close-up needs a separate layer to keep foreground chains
+            // from obscuring the interface. Full view uses one opaque 3D scene.
+            host.classList.toggle("focused", focused);
             highlightViewer.clear();
-            models.forEach((model, id) => {
-                if (selectedIds.includes(id)) model.hide();
+            viewer.removeAllShapes();
+            nodes.forEach(node => {
+                const model = models.get(node.id);
+                if (overviewHighlights.includes(node.id)) {
+                    model.setStyle({}, {cartoon: {color: neutralColor, opacity: 1}});
+                }
+                if (focused && selectedIds.includes(node.id)) model.hide();
                 else model.show();
             });
+            overviewHighlights = focused ? [] : selectedIds;
+            const renderer = focused ? highlightViewer : viewer;
             selectedIds.forEach((id, index) => {
-                const model = highlightViewer.addModel(nodeById[id].pdb, "pdb");
-                if (selectedEdge) styleInterface(model, index);
+                const model = focused ? highlightViewer.addModel(nodeById[id].pdb, "pdb") : models.get(id);
+                if (selectedEdge) styleInterface(renderer, model, index);
                 else model.setStyle({}, {cartoon: {color: colors[index], opacity: 1}});
             });
-            highlightViewer.render();
+            if (focused) highlightViewer.render();
             viewer.render();
         }
         function fitCamera() {
@@ -913,12 +920,13 @@ _PAGE = """<!DOCTYPE html>
             const diameter = Math.max(10, data.camera.diameter);
             viewer.zoom(0.92 * diameter / Math.max(span[1], span[0] / aspect, 10));
         }
-        function showStructure(closeUp, refit = true) {
+        function showStructure(closeUp) {
             if (!viewer) return;
             focused = closeUp && Boolean(selectedEdge);
             focusButton.setAttribute("aria-pressed", String(focused));
-            resetButton.setAttribute("aria-pressed", String(Boolean(selectedEdge) && !focused));
-            if (refit) fitCamera();
+            resetButton.setAttribute("aria-pressed", String(!focused));
+            styleAssembly();
+            fitCamera();
         }
         function initViewers() {
             try {
@@ -929,12 +937,11 @@ _PAGE = """<!DOCTYPE html>
                 const depth = Math.max(50, data.camera.diameter * 2);
                 highlightViewer.setSlab(-depth, depth);
                 viewer.linkViewer(highlightViewer);
-                nodes.forEach((node, i) => {
+                nodes.forEach(node => {
                     const model = viewer.addModel(node.pdb, "pdb");
-                    model.setStyle({}, {cartoon: {color: palette[i % palette.length]}});
+                    model.setStyle({}, {cartoon: {color: neutralColor, opacity: 1}});
                     models.set(node.id, model);
                 });
-                styleAssembly();
                 showStructure(false);
             } catch (error) {
                 console.error(error);
@@ -944,19 +951,30 @@ _PAGE = """<!DOCTYPE html>
                 return;
             }
             // Reuse a single renderer for previews to avoid exhausting browser WebGL contexts.
-            const preview = $3Dmol.createViewer("thumbnails", {backgroundColor: "white"});
+            preview = $3Dmol.createViewer("thumbnails", {backgroundColor: "white"});
             let i = 0;
             function thumbnail() {
                 const node = nodes[i++];
-                preview.clear();
-                preview.addModel(node.pdb, "pdb");
-                preview.setStyle({}, {cartoon: {color: "spectrum"}});
-                preview.zoomTo();
-                preview.render();
-                node.image.src = preview.pngURI();
+                updateThumbnail(node, selectedIds.indexOf(node.id));
                 if (i < nodes.length) requestAnimationFrame(thumbnail);
             }
             requestAnimationFrame(thumbnail);
+        }
+        function updateThumbnail(node, index) {
+            const color = index < 0 ? neutralColor : colors[index];
+            if (node.thumbnailColor === color) return;
+            if (index < 0 && node.neutralImage) {
+                node.image.src = node.neutralImage;
+            } else {
+                preview.clear();
+                preview.addModel(node.pdb, "pdb");
+                preview.setStyle({}, {cartoon: {color}});
+                preview.zoomTo();
+                preview.render();
+                node.image.src = preview.pngURI();
+                if (index < 0) node.neutralImage = node.image.src;
+            }
+            node.thumbnailColor = color;
         }
         function select(ids, edge = null) {
             selectedIds = ids;
@@ -991,6 +1009,7 @@ _PAGE = """<!DOCTYPE html>
             }
             nodes.forEach(node => {
                 const index = ids.indexOf(node.id);
+                if (preview && (index >= 0 || node.thumbnailColor)) updateThumbnail(node, index);
                 node.element.classList.toggle("selected", index >= 0);
                 if (index >= 0) node.element.style.setProperty("--color", colors[index]);
                 else node.element.style.removeProperty("--color");
@@ -1003,8 +1022,7 @@ _PAGE = """<!DOCTYPE html>
             focusButton.hidden = !edge || !viewer;
             atomKey.hidden = focusButton.hidden;
             document.getElementById("controls-hint").hidden = !atomKey.hidden;
-            if (viewer) styleAssembly();
-            showStructure(Boolean(edge), Boolean(edge) || focused);
+            showStructure(Boolean(edge));
         }
         const showPair = edge => select([edge.chain1, edge.chain2], edge);
         focusButton.onclick = () => showStructure(true);
@@ -1024,7 +1042,7 @@ _PAGE = """<!DOCTYPE html>
                 ctx.moveTo(a.x, a.y);
                 ctx.lineTo(edge.point.x, edge.point.y);
                 ctx.lineTo(b.x, b.y);
-                ctx.strokeStyle = edge === selectedEdge ? "#193b5b" : edge.color;
+                ctx.strokeStyle = edge === selectedEdge ? "#193b5b" : "#95a7bb";
                 ctx.lineWidth = edge === selectedEdge ? 7 : edge.width * 0.65;
                 ctx.stroke();
             }
